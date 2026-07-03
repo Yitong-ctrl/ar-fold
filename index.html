@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AR 折叠纸片 · 复刻</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:-apple-system,system-ui,sans-serif;}
+  #wrap{position:fixed;inset:0;}
+  #bg{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;filter:brightness(.62) saturate(.9);}
+  #cv{position:absolute;inset:0;width:100%;height:100%;}
+  #status{position:absolute;left:10px;top:8px;color:#8f8;font:12px monospace;z-index:9;text-shadow:0 0 3px #000;white-space:pre;}
+  .vig{position:absolute;inset:0;pointer-events:none;box-shadow:inset 0 0 240px 60px rgba(0,0,0,.55);}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <img id="bg" crossorigin="anonymous" />
+  <video id="vid" playsinline muted style="display:none"></video>
+  <canvas id="cv"></canvas>
+  <div class="vig"></div>
+  <div id="status">booting…</div>
+</div>
+
+<script type="importmap">
+{ "imports": { "three": "./vendor/three.module.js" } }
+</script>
+<script type="module">
+import * as THREE from 'three';
+
+const P = new URLSearchParams(location.search);
+const LIVE = !P.has('bench');               // deployed: default LIVE (webcam); ?bench for static test
+const S = document.getElementById('status');
+const log = (m)=>{ S.textContent = m; };
+
+// ---------------- config ----------------
+const CFG = {
+  seg: 56,             // mesh subdivisions per side
+  edge: 0.02,          // white border width (uv)
+  cornerR: 0.13,       // red corner-dot radius (uv)
+  foldMax: 1.5,        // max fold angle (rad)
+};
+
+// ---------------- three basics ----------------
+const canvas = document.getElementById('cv');
+const renderer = new THREE.WebGLRenderer({canvas, alpha:true, antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(44, 1, 0.1, 100);   // moderate fov: depth reads as 3D, toWorld3 keeps corners glued
+camera.position.set(0,0,7);
+
+let tanF=1, lastTexAspect=1, matReady=false;
+// map screen uv → texture uv the same way the background uses object-fit:cover
+function setCover(texAspect){
+  lastTexAspect = texAspect;
+  if(!matReady) return;
+  const sa = innerWidth/innerHeight;
+  if(texAspect > sa) mat.uniforms.uCover.value.set(sa/texAspect, 1);
+  else               mat.uniforms.uCover.value.set(1, texAspect/sa);
+}
+function resize(){
+  const w = innerWidth, h = innerHeight;
+  renderer.setSize(w,h,false);
+  camera.aspect = w/h; camera.updateProjectionMatrix();
+  tanF = Math.tan(THREE.MathUtils.degToRad(camera.fov/2));
+  setCover(lastTexAspect);
+}
+addEventListener('resize', resize); resize();
+
+// place a normalized screen point (nx,ny in [0,1], y-down) at world depth Z,
+// on the exact ray through that screen point → stays pinned to the fingertip.
+function toWorld3(nx, ny, Z=0){
+  const dist = camera.position.z - Z;
+  const hH = dist*tanF, hW = hH*camera.aspect;
+  return new THREE.Vector3( (nx-0.5)*2*hW, (0.5-ny)*2*hH, Z );
+}
+
+// ---------------- sheet geometry + shader ----------------
+const geo = new THREE.PlaneGeometry(1,1,CFG.seg,CFG.seg);
+const uvArr = geo.attributes.uv.array.slice();      // base (u,v) per vertex
+const vCount = geo.attributes.position.count;
+
+const mat = new THREE.ShaderMaterial({
+  side: THREE.DoubleSide,
+  uniforms: {
+    uTex:   { value: null },
+    uEdge:  { value: CFG.edge },
+    uCornerR:{ value: CFG.cornerR },
+    uTexFlip:{ value: 0 },              // mirror texture horizontally (live selfie)
+    uLight: { value: new THREE.Vector3(0.72,0.25,0.62).normalize() },   // side-lit → two facets contrast
+    uFold:   { value: 0 },              // 0..1 fold strength (drives crease highlight)
+    uCover:  { value: new THREE.Vector2(1,1) },  // map screen→video uv like object-fit:cover
+  },
+  vertexShader: `
+    varying vec2 vUv; varying vec3 vN; varying vec3 vView; varying vec2 vScreen;
+    void main(){
+      vUv = uv;
+      vN = normalize(normalMatrix * normal);
+      vec4 mv = modelViewMatrix * vec4(position,1.0);
+      vView = normalize(-mv.xyz);
+      vec4 clip = projectionMatrix * mv;
+      vScreen = clip.xy/clip.w * 0.5 + 0.5;     // this point's screen position → projection sampling
+      gl_Position = clip;
+    }
+  `,
+  fragmentShader: `
+    precision highp float;
+    varying vec2 vUv; varying vec3 vN; varying vec3 vView; varying vec2 vScreen;
+    uniform sampler2D uTex; uniform float uEdge, uCornerR, uTexFlip, uFold;
+    uniform vec2 uCover; uniform vec3 uLight;
+
+    // 8x8 Bayer ordered dither
+    float bayer(vec2 p){
+      int x=int(mod(p.x,8.0)), y=int(mod(p.y,8.0));
+      int i=y*8+x;
+      // flattened 8x8 bayer matrix / 64
+      float m[64];
+      m[0]=0.;m[1]=32.;m[2]=8.;m[3]=40.;m[4]=2.;m[5]=34.;m[6]=10.;m[7]=42.;
+      m[8]=48.;m[9]=16.;m[10]=56.;m[11]=24.;m[12]=50.;m[13]=18.;m[14]=58.;m[15]=26.;
+      m[16]=12.;m[17]=44.;m[18]=4.;m[19]=36.;m[20]=14.;m[21]=46.;m[22]=6.;m[23]=38.;
+      m[24]=60.;m[25]=28.;m[26]=52.;m[27]=20.;m[28]=62.;m[29]=30.;m[30]=54.;m[31]=22.;
+      m[32]=3.;m[33]=35.;m[34]=11.;m[35]=43.;m[36]=1.;m[37]=33.;m[38]=9.;m[39]=41.;
+      m[40]=51.;m[41]=19.;m[42]=59.;m[43]=27.;m[44]=49.;m[45]=17.;m[46]=57.;m[47]=25.;
+      m[48]=15.;m[49]=47.;m[50]=7.;m[51]=39.;m[52]=13.;m[53]=45.;m[54]=5.;m[55]=37.;
+      m[56]=63.;m[57]=31.;m[58]=55.;m[59]=23.;m[60]=61.;m[61]=29.;m[62]=53.;m[63]=21.;
+      return m[i]/64.0 - 0.5;
+    }
+    // EFFECT 0: terrain posterize (cool)
+    vec3 palette(float t){
+      if(t<0.20) return vec3(0.16,0.11,0.52);   // indigo
+      if(t<0.40) return vec3(0.10,0.36,0.86);   // blue
+      if(t<0.60) return vec3(0.09,0.70,0.68);   // teal
+      if(t<0.78) return vec3(0.36,0.86,0.30);   // green
+      if(t<0.90) return vec3(0.93,0.90,0.22);   // yellow rim
+      return vec3(0.98,0.98,0.95);              // warm white
+    }
+    // EFFECT 1: red/white halftone print — dot radius grows with ink (1-luma)
+    vec3 halftone(float ink){
+      vec2 cell = fract(gl_FragCoord.xy/6.0) - 0.5;
+      float r = sqrt(clamp(ink,0.0,1.0))*0.72;
+      float dotv = smoothstep(r, r-0.18, length(cell));
+      return mix(vec3(1.0), vec3(0.86,0.11,0.11), dotv);
+    }
+    // EFFECT 2: navy→cyan duotone
+    vec3 duotone(float t){ return mix(vec3(0.03,0.06,0.28), vec3(0.55,0.95,1.0), t); }
+    // EFFECT 3: risograph black→magenta→yellow
+    vec3 riso(float t){
+      if(t<0.33) return mix(vec3(0.05), vec3(0.86,0.12,0.55), t/0.33);
+      if(t<0.66) return mix(vec3(0.86,0.12,0.55), vec3(0.97,0.83,0.15), (t-0.33)/0.33);
+      return mix(vec3(0.97,0.83,0.15), vec3(1.0), (t-0.66)/0.34);
+    }
+    // pick 1 of 4 effects by panel index
+    vec3 effect(float idx, float band){
+      if(idx<0.5) return palette(band);
+      if(idx<1.5) return halftone(1.0-band);
+      if(idx<2.5) return duotone(band);
+      return riso(band);
+    }
+    void main(){
+      vec2 uv = vUv;
+      // PROJECTION SAMPLING: each point shows the real scene directly BEHIND it → aligned,
+      // not mirror-flipped, no squish. uCover matches object-fit:cover; mirror to match selfie bg.
+      vec2 suv = (vScreen-0.5)*uCover + 0.5;
+      if(uTexFlip>0.5) suv.x = 1.0 - suv.x;
+      vec3 src = texture2D(uTex, suv).rgb;
+      float luma = dot(src, vec3(0.299,0.587,0.114));
+      float d = bayer(gl_FragCoord.xy);
+      float q = clamp(luma + d*0.06, 0.0, 1.0);
+      float band = floor(q*7.0)/7.0 + 0.07;
+
+      // 4 horizontal panels (5 points along v) → EACH PANEL A DIFFERENT EFFECT
+      float panel = floor(uv.y*4.0);
+      vec3 col = effect(panel, band);
+
+      // lighting: each folded panel's normal differs → panels shade apart
+      vec3 N = normalize(vN);
+      float diff = clamp(dot(N, normalize(uLight)),0.0,1.0);
+      float rim  = pow(1.0 - clamp(dot(N, normalize(vView)),0.0,1.0), 2.5);
+      col *= (0.82 + 0.26*diff);
+      col += rim*vec3(0.9,0.95,1.0)*0.30;
+
+      // white crease highlight at the 3 horizontal fold lines (v=.25,.5,.75)
+      float fv = fract(uv.y*4.0);
+      float crease = smoothstep(0.05, 0.0, min(fv, 1.0-fv));
+      col = mix(col, vec3(1.0), crease*(0.35+0.4*uFold));
+
+      // white border frame
+      float b = min(min(uv.x, 1.0-uv.x), min(uv.y, 1.0-uv.y));
+      if(b < uEdge) col = mix(vec3(1.0), col, smoothstep(uEdge*0.4, uEdge, b));
+
+      // red halftone corner markers (4 corners)
+      float md = 1e9;
+      md=min(md, distance(uv, vec2(0.0,0.0)));
+      md=min(md, distance(uv, vec2(1.0,0.0)));
+      md=min(md, distance(uv, vec2(0.0,1.0)));
+      md=min(md, distance(uv, vec2(1.0,1.0)));
+      if(md < uCornerR){
+        vec2 g = fract(gl_FragCoord.xy/6.0)-0.5;
+        float dot = step(length(g),0.34);
+        float fade = smoothstep(uCornerR, uCornerR*0.5, md);
+        col = mix(col, vec3(0.95,0.12,0.12), dot*fade);
+      }
+      gl_FragColor = vec4(col,1.0);
+    }
+  `,
+});
+const sheet = new THREE.Mesh(geo, mat);
+scene.add(sheet);
+matReady = true; setCover(lastTexAspect);
+
+// ---------------- lofted sheet (5 fingertips per edge) + SINGLE top-strip fold ----------------
+// edgeL/edgeR = each hand's 5 fingertips (top→bottom) = "5 points per edge". The sheet is a
+// FLAT front face; only the top strip (v < CREASE_V) folds back about the crease → a box-face
+// look (not a fan). The 4 horizontal bands still each get a different effect in the shader.
+const CREASE_V = 0.26;        // top strip below this v folds back
+const _P=new THREE.Vector3(), _L=new THREE.Vector3(), _R=new THREE.Vector3(),
+      _A=new THREE.Vector3(), _B=new THREE.Vector3(), _ax=new THREE.Vector3(), _pv=new THREE.Vector3();
+function samplePoly(pts, t, out){
+  const n = pts.length-1;
+  const x = Math.min(Math.max(t,0),1)*n;
+  const i = Math.min(Math.floor(x), n-1);
+  out.lerpVectors(pts[i], pts[i+1], x-i);
+}
+function cornersOf(eL, eR){ return [ eL[0], eR[0], eL[eL.length-1], eR[eR.length-1] ]; }
+function loftAt(eL,eR,u,v,out){ samplePoly(eL,v,_L); samplePoly(eR,v,_R); out.lerpVectors(_L,_R,u); }
+function updateSheet(edgeL, edgeR, theta=0){
+  const pos = geo.attributes.position.array;
+  loftAt(edgeL,edgeR,0,CREASE_V,_A);           // crease line (horizontal) at v=CREASE_V
+  loftAt(edgeL,edgeR,1,CREASE_V,_B);
+  _ax.copy(_B).sub(_A).normalize();
+  for(let k=0;k<vCount;k++){
+    const u = uvArr[k*2], v = uvArr[k*2+1];
+    loftAt(edgeL,edgeR,u,v,_P);
+    if(theta>0.0001 && v < CREASE_V){          // only the top strip folds back
+      _pv.copy(_P).sub(_A); const t=_pv.dot(_ax); _pv.copy(_ax).multiplyScalar(t).add(_A);
+      _P.sub(_pv).applyAxisAngle(_ax, theta).add(_pv);
+    }
+    pos[k*3]=_P.x; pos[k*3+1]=_P.y; pos[k*3+2]=_P.z;
+  }
+  geo.attributes.position.needsUpdate = true;
+  geo.computeVertexNormals();
+}
+
+// ---------------- texture loading ----------------
+function loadBenchTexture(){
+  return new Promise((res)=>{
+    const bg = document.getElementById('bg');
+    bg.src = 'test_face.jpg';
+    const loader = new THREE.TextureLoader();
+    loader.setCrossOrigin('anonymous');
+    loader.load('test_face.jpg', (t)=>{ t.colorSpace=THREE.SRGBColorSpace; res(t); },
+      undefined, ()=>res(null));
+  });
+}
+
+// ---------------- run ----------------
+let frame=0;
+async function main(){
+  if(!LIVE){
+    log('bench: loading texture…');
+    const tex = await loadBenchTexture();
+    mat.uniforms.uTex.value = tex;
+    setCover(1);                                      // test_face.jpg is square
+    // simulate two hands, 5 fingertips per edge (top→bottom), forming the left/right edges
+    const ys = [0.28,0.40,0.51,0.62,0.72];
+    const mkEdge = (x0)=> ys.map((y)=> toWorld3(x0, y, 0));
+    const anim = ()=>{
+      frame++;
+      const edgeL = mkEdge(0.28), edgeR = mkEdge(0.72);
+      const theta = 1.15;                             // hold folded (rAF pauses when backgrounded)
+      mat.uniforms.uFold.value = theta;
+      updateSheet(edgeL, edgeR, theta);
+      renderer.render(scene,camera);
+      log(`bench frame ${frame}  fold=${theta.toFixed(2)}  panels=4`);
+      requestAnimationFrame(anim);
+    };
+    anim();
+  } else {
+    await runLive();
+  }
+}
+
+// ---------------- LIVE: webcam + MediaPipe Hands ----------------
+const EMA = 0.45;                 // edge smoothing
+let smL = null, smR = null;       // smoothed left/right finger edges (Vector3[])
+let thetaS = 0;                   // smoothed fold angle
+
+async function runLive(){
+  log('live: starting camera…');
+  const video = document.getElementById('vid');
+  document.getElementById('bg').style.display='none';
+  // show mirrored webcam as background
+  video.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1);filter:brightness(.62) saturate(.9);display:block';
+  let stream;
+  try{
+    stream = await navigator.mediaDevices.getUserMedia({video:{width:1280,height:720,facingMode:'user'},audio:false});
+  }catch(e){ log('camera denied: '+e.message); return; }
+  video.srcObject = stream;
+  await video.play();
+
+  const vtex = new THREE.VideoTexture(video);
+  vtex.colorSpace = THREE.SRGBColorSpace;
+  mat.uniforms.uTex.value = vtex;
+  mat.uniforms.uTexFlip.value = 1;       // texture mirrored to match mirrored background
+  const setVidCover = ()=> setCover((video.videoWidth||16)/(video.videoHeight||9));
+  setVidCover();
+
+  // demo edges: a centered panel shown when there are no hands / model not ready yet
+  const DYS = [0.30,0.40,0.50,0.60,0.70];
+  const demoEdges = ()=>({ L: DYS.map(y=>toWorld3(0.34,y,0)), R: DYS.map(y=>toWorld3(0.66,y,0)) });
+
+  // START RENDERING IMMEDIATELY — do NOT wait for the hand model (China CDNs may be slow/blocked).
+  let hl=null, modelMsg='加载手部模型中…（先显示中央演示）', last=-1;
+  const t0 = performance.now();
+  const loop = ()=>{
+    const ts = performance.now();
+    let tracked=false;
+    if(hl && video.currentTime!==last){
+      last = video.currentTime;
+      let res=null; try{ res = hl.detectForVideo(video, ts); }catch(e){}
+      const r = res && cornersFromHands(res.landmarks);
+      if(r){
+        if(smL){ smL.forEach((s,i)=>s.lerp(r.edgeL[i],EMA)); smR.forEach((s,i)=>s.lerp(r.edgeR[i],EMA)); }
+        else   { smL = r.edgeL; smR = r.edgeR; }
+        thetaS += (r.theta - thetaS)*0.3;
+        tracked=true;
+        log(`hands:2  fold:${thetaS.toFixed(2)}`);
+      } else { smL=smR=null; }
+    }
+    sheet.visible = true;
+    setVidCover();
+    if(tracked || smL){
+      mat.uniforms.uFold.value = thetaS;
+      updateSheet(smL, smR, thetaS);
+    } else {
+      const th = 0.55 + 0.45*Math.sin((ts-t0)/700);   // gentle auto-fold demo
+      mat.uniforms.uFold.value = th;
+      const d = demoEdges();
+      updateSheet(d.L, d.R, th);
+      log(hl ? 'hands:0 —— 双手张开五指比框（中央演示中）' : modelMsg);
+    }
+    renderer.render(scene,camera);
+    requestAnimationFrame(loop);
+  };
+  loop();
+
+  // load the hand model in the BACKGROUND; tracking upgrades the demo when ready
+  (async()=>{
+    try{
+      const T = await import('./vendor/tasks-vision.mjs');
+      const fileset = await T.FilesetResolver.forVisionTasks('./vendor/wasm');
+      const opts = (dele)=>({ baseOptions:{ modelAssetPath:'./models/hand_landmarker.task', delegate:dele }, numHands:2, runningMode:'VIDEO' });
+      try{ hl = await T.HandLandmarker.createFromOptions(fileset, opts('GPU')); }
+      catch(_){ hl = await T.HandLandmarker.createFromOptions(fileset, opts('CPU')); }
+    }catch(e){
+      modelMsg = '手部模型加载失败(可能CDN被墙): '+e.message+' —— 仍在中央演示';
+      log(modelMsg); console.error(e);
+    }
+  })();
+}
+
+// Build two finger-EDGES (each hand's 5 fingertips, top→bottom = the "5 points per edge")
+// + a fold angle driven by tilting/flipping the hands forward.
+const TIPS = [4,8,12,16,20];   // thumb,index,middle,ring,pinky tips
+const Kfold = 14;              // forward-tilt → fold-angle gain
+function cornersFromHands(hands){
+  if(!hands || hands.length<2) return null;
+  const mx = (lm)=>1-lm.x;                     // mirror to match displayed video
+  const pack = (h)=>{
+    const pts = TIPS.map(idx=>({x:mx(h[idx]), y:h[idx].y}));
+    pts.sort((a,b)=>a.y-b.y);                   // order top→bottom
+    const cx = pts.reduce((s,p)=>s+p.x,0)/pts.length;
+    const fwd = -(h[4].z + h[8].z)/2;           // fingertips toward camera = tilt forward
+    return {pts, cx, fwd};
+  };
+  const a=pack(hands[0]), b=pack(hands[1]);
+  const L = a.cx<=b.cx? a:b, R = a.cx<=b.cx? b:a;   // left / right hand
+  const edgeL = L.pts.map(p=>toWorld3(p.x, p.y, 0));
+  const edgeR = R.pts.map(p=>toWorld3(p.x, p.y, 0));
+  const theta = THREE.MathUtils.clamp((L.fwd + R.fwd)/2 * Kfold, 0, 1.7);
+  return {edgeL, edgeR, theta};
+}
+
+main();
+window.__mat = mat; window.__cfg = CFG;
+</script>
+</body>
+</html>
